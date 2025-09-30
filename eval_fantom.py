@@ -45,7 +45,7 @@ class FantomEvalAgent():
         self.args = args
         self.prompt_header = "This is a theory-of-mind test. Please answer the question regarding facts or beliefs, based on the following in-person conversation between individuals who have just met.\n\n"
         model_name_suffix = self.args.model.split("/")[-1]
-        self.output_filename_suffix = '_{}_input_{}_cot-{}.json'.format(self.args.conversation_input_type, model_name_suffix, self.args.use_cot)
+        self.output_filename_suffix = '_debug_{}_input_{}_cot-{}.json'.format(self.args.conversation_input_type, model_name_suffix, self.args.use_cot)
         self.load_fantom()
         self.setup_fantom()
 
@@ -219,6 +219,7 @@ class FantomEvalAgent():
             list: Updated list of question-answer pairs with evaluation results and predictions.
         """
         print("Running evaluation...")
+
         assert len(qas) == len(predictions), "Number of questions and model predictions should be the same."
 
         for qa, pred in tqdm(zip(qas, predictions), total=len(qas)):
@@ -612,6 +613,7 @@ class FantomEvalAgent():
             if len(df) > 0:
                 last_idx = df.iloc[-1]['index']
                 model_responses = df['response'].tolist()
+
             else:
                 last_idx = -1
                 model_responses = []
@@ -719,7 +721,7 @@ if __name__ == '__main__':
     )
     parser.add_argument('--batch-size',
                         type=int,
-                        default=1,
+                        default=8,
                         help='batch size for evaluation',
     )
     parser.add_argument('--conversation-input-type',

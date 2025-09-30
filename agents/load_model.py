@@ -2,6 +2,7 @@ from .claude import AsyncClaudeAgent
 from .gemini import AsyncGeminiAgent
 from .gpt import GPT3BaseAgent, AsyncConversationalGPTBaseAgent
 from .huggingface import ZephyrAgent
+from .huggingface import CustomModelAgent, vLLMAgent
 from .together_ai import AsyncTogetherAIAgent, AsyncLlama3Agent
 
 def load_model(model_name, **kwargs):
@@ -19,6 +20,9 @@ def load_model(model_name, **kwargs):
         model = AsyncTogetherAIAgent({'model': model_name.removesuffix("-tg"), 'temperature': 0, 'max_tokens': 128, **kwargs})
     elif model_name.startswith('zephyr'):
         model = ZephyrAgent(**kwargs)
+    elif model_name.startswith('/data') or model_name.startswith('Qwen'):
+        use_reasoning_prompt = model_name.startswith('/data')
+        model = vLLMAgent(model_path=model_name,use_reasoning_prompt=use_reasoning_prompt, **kwargs)
     else:
         raise NotImplementedError
 

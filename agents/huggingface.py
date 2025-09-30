@@ -1,6 +1,24 @@
+import datetime
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM, pipeline
 from .base import BaseAgent
+from vllm import LLM, SamplingParams
+from xml_parser import XMLParser
+import os
+import json
+REASONING_PROMPT = """
+This is a theory-of-mind test. Please answer the question regarding facts or beliefs, based on the following in-person conversation between individuals who have just met. Before answering, think step-by-step and reason about the question within the <reasoning> tags. After reasoning, provide your answer within the <response> tags.
+You should assume the following.
+(1) An agent witnesses everything and every movement before exiting a room.
+(2) An agent A can infer another agent B’s mental state only if A and B have been in the same room, or have private or public interactions. 
+Answer in the following format:   
+<reasoning>
+...
+</reasoning>
+<response>
+...
+</response>
+"""
 
 class HuggingFaceAgent(BaseAgent):
     def __init__(self, **kwargs):
@@ -41,6 +59,13 @@ class HuggingFaceAgent(BaseAgent):
             outputs = self.model.generate(**encoded_texts, max_new_tokens=365, do_sample=do_sample)
         responses = self.decode(outputs)
         return responses
+
+    # Add the missing generate method
+    def generate(self, prompt, **kwargs):
+        """
+        Implement the abstract generate method from BaseAgent
+        """
+        return self.interact(prompt, **kwargs.get('do_sample', True))
 
     def batch_interact(self, texts, do_sample=True):
         prompts = [self.preprocess_input(text) for text in texts] # XXX: apply those chat-specific templates beforehand and make them into pipeline batch and directly feed the pipeline
@@ -88,7 +113,7 @@ class HuggingFaceChatAgent(HuggingFaceAgent):
         return chat_prompt
 
     def postprocess_output(self, response):
-        return response.split(self.model_output_token)[-1].strip()
+        return response
 
 class Llama2Agent(HuggingFaceAgent):
     def __init__(self, **kwargs):
@@ -170,3 +195,128 @@ class GemmaInstructAgent(HuggingFaceChatAgent):
                                                           torch_dtype=torch.float16, attn_implementation="flash_attention_2")
         self.model_output_token = "\nmodel\n"
         self.init_pipeline()
+
+class CustomModelAgent(HuggingFaceChatAgent):
+    def __init__(self,
+                model_path = "Qwen/Qwen-7B-Chat",
+                **kwargs):
+        super().__init__(**kwargs)
+        self.tokenizer = AutoTokenizer.from_pretrained(model_path, padding_side='left')
+        self.model = AutoModelForCausalLM.from_pretrained(model_path, device_map="auto",
+                                                          torch_dtype=torch.float16, attn_implementation="flash_attention_2")
+        self.init_pipeline()
+
+class vLLMAgent(HuggingFaceChatAgent):
+    def __init__(self, 
+                model_path,
+                use_reasoning_prompt=False,
+                max_tokens=400,
+                temperature=0.6,
+                tensor_parallel_size=1,
+                top_p=1.0,
+                **kwargs):
+        self.model_path = model_path
+        self.max_tokens = max_tokens
+        self.temperature = temperature
+        self.top_p = top_p
+        self.use_reasoning_prompt = use_reasoning_prompt
+        if self.use_reasoning_prompt:
+            self.parser = XMLParser(fields=["reasoning", "response"])
+
+        datetime_str = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        self.log_dir = os.path.join("/data/user_data/ayudhs/textarena/fantom/data/logs", model_path.split("/")[-1]+f"_{datetime_str}")
+        os.makedirs(self.log_dir, exist_ok=True)
+        self.log_file = os.path.join(self.log_dir, "raw_responses.jsonl")
+        # Initialize vLLM engine
+        self.vllm_engine = LLM(
+            model=model_path,
+            tensor_parallel_size=tensor_parallel_size,
+            max_num_batched_tokens=65536,  # Adjust as needed
+            gpu_memory_utilization=0.9,   # Adjust based on your GPU memory
+        )
+        
+        # Initialize tokenizer for potential text processing
+        self.tokenizer = AutoTokenizer.from_pretrained(model_path)
+        if not self.tokenizer.pad_token:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+            
+    def interact(self, text, do_sample=True):
+        """Generate a response for a single input text"""
+        prompt = self.preprocess_input(text)
+        
+        # Set sampling parameters
+        sampling_params = SamplingParams(
+            temperature=self.temperature if do_sample else 0.0,
+            top_p=self.top_p,
+            max_tokens=self.max_tokens,
+        )
+        
+        # Generate with vLLM
+        outputs = self.vllm_engine.generate(prompt, sampling_params)
+        response = outputs[0].outputs[0].text
+        
+        return self.postprocess_output(response)
+    
+    def batch_interact(self, texts, do_sample=True):
+        """Generate responses for a batch of input texts"""
+        prompts = [self.preprocess_input(text) for text in texts]
+        
+        # Set sampling parameters
+        sampling_params = SamplingParams(
+            temperature=self.temperature if do_sample else 0.0,
+            top_p=self.top_p,
+            max_tokens=self.max_tokens,
+        )
+        
+        # Generate with vLLM in batch mode
+        outputs = self.vllm_engine.generate(prompts, sampling_params)
+        
+        # Extract and process responses
+        responses = []
+        for output in outputs:
+            response = output.outputs[0].text
+            processed_response = self.postprocess_output(response)
+            responses.append(processed_response)
+            
+            
+            log_entry = {
+                "prompt": prompts[outputs.index(output)],
+                "response": response,
+                "processed_response": processed_response
+            }
+            
+            # Append log entry in JSONL format (each line is a complete JSON object)
+            try:
+                with open(self.log_file, 'a') as f:
+                    f.write(json.dumps(log_entry) + '\n')
+            except Exception as e:
+                print(f"Error saving log: {e}")
+            
+        return responses
+    
+    def generate(self, prompt, **kwargs):
+        """Implement abstract method from BaseAgent"""
+        do_sample = kwargs.get('do_sample', True)
+        return self.interact(prompt, do_sample)
+
+    def preprocess_input(self, text):
+        if self.use_reasoning_prompt:
+            messages = [
+                {"role": "system", "content": REASONING_PROMPT},
+                {"role": "user", "content": text},
+            ]
+        else:
+            messages = [
+                {"role": "user", "content": text},
+            ]
+        chat_prompt = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        return chat_prompt
+
+    def postprocess_output(self, response):
+        """Post-process the generated response"""
+
+        parsed_response = None
+        if self.use_reasoning_prompt:
+            parsed_response = self.parser.parse(response).response
+        response = parsed_response if parsed_response else response
+        return response
